@@ -77,3 +77,68 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 航行通告：新旧交接格式迁移与航次签收（H41 / X2 / V71 专项）
+
+`notice` 模块在通用台账之上增加了一条完整的交接签收链路，领域逻辑集中在
+`backend/app/services/notice_flow.py`，路由在 `backend/app/routers/notice_flow.py`，
+前端入口是航行通告页内的 `frontend/src/views/NoticeFlowPanel.vue`
+（路由 `/notice`，带 `data-testid="notice-flow-panel"`）。
+
+核心规则：
+
+1. **固定列 CSV 分批导入**：旧列格式没有「辖段」「签发依据」两列，导入后范围一律为
+   `未知`，旧文件里不存在的航段/依据绝不会被当成真实适用范围；新格式按表头识别
+   辖段与签发依据。同一原编号重复交付（重传旧档）幂等，只追加重传历史，不新建
+   版本/回执、不重发签收。
+2. **原编号与发布历史可追溯**：档案以 `通告原编号`（如 H41）为主键，版本链与
+   append-only 历史永久保留，补录更正只新增版本。
+3. **交接档案回执与受理闸门**：每次交付/迁移生成回执（`RCV-xxxx`），回执经
+   `受理` 后，含真实辖段（如 `X2`）的新版 H41 才成为签收依据。
+4. **航次签收闸门**：`V71` 签收 H41 必须同时满足：新版 H41 限制 `X2` 且回执
+   `已受理`、V71 船舶轨迹途经 `X2`（凭回执确认范围，证据字段
+   `scope.evidence_receipt_no`）。
+5. **待核预约先占时段**：旧档缺航段而船员同时提签时，只发一张 `APT-xxxx`
+   待核预约并自动安排补核时段（默认取通告时段内首个 30 分钟槽，H41 的
+   `08:00-10:00` → `08:00-08:30`），排班结论 `decision=occupy_slot_first`、
+   `can_schedule_first=true`；预约先占时段不等于放行签收，签收仍等受理。
+6. **迁移去重与待办同步**：迁移历史签收时，同一（通告原编号, 船次）已有
+   `已签收` 记录的重复提交只保留原签收；批次内重复同样去重；结果写入
+   船次待办（`SIGN-/VERIFY-/MIG-` 前缀待办）。
+7. **旧入口可回溯**：`GET /api/notice-flow/old-entry/H41` 同时返回原档
+   （含原始 CSV 行与 08:00–10:00 时段）、签收时快照的「当时采用版本」和
+   「已经受理的回执」。
+
+主要接口（均返回 JSON，写操作响应含 `ok/message`）：
+
+| 方法与路径 | 用途 |
+| --- | --- |
+| `POST /api/notice/import-csv`（或 `/api/notice-flow/import-csv`） | 导入 CSV：`{csv, format:auto|old-fixed-csv|new-scope-basis, workstation, migrate}`；也接受 `text/csv` 原始报文与 `POST /api/notice-flow/import-file` multipart 上传 |
+| `GET /api/notice-flow/archives/{H41}` | 原档、版本链、回执、签收、预约、范围状态 |
+| `GET /api/notice-flow/old-entry/{H41}` | 旧入口视图：原档 + 当时采用版本 + 已受理回执 |
+| `POST /api/notice-flow/corrections` | 新格式补录/更正（`{original_no, segments:["X2"], basis, correction_target}`），生成回执 |
+| `POST /api/notice-flow/receipts/{RCV}/accept` | 受理交接回执（受理后才开放签收） |
+| `POST /api/notice-flow/voyages` / `GET /api/notice-flow/voyages/{V71}` | 登记船次轨迹途经航段 |
+| `GET /api/notice-flow/signability?original_no=H41&voyage_no=V71` | 签收资格与逐项闸门 |
+| `POST /api/notice-flow/concurrent-submit` | 「补录 X2 + 船员提签」原子组合提交，返回唯一待核预约与排班结论 |
+| `GET /api/notice-flow/scheduling-check?...` | 查询待核能否先排班 |
+| `POST /api/notice-flow/signoffs` / `POST /api/notice-flow/signoffs/{SIGN}/confirm` | 船员提签 / 受理后确认签收（重复提交幂等） |
+| `POST /api/notice-flow/appointments` | 值班员安排/调整补核时段 |
+| `GET /api/notice-flow/todos?voyage_no=V71` | 船次待办 |
+| `POST /api/notice-flow/migrate` | 迁移历史签收记录（重复已确认船次保留原签收，同步待办） |
+| `POST /api/notice-flow/migrate-notices` | 迁移旧通告档案到新格式容器（缺失辖段/依据保持为空） |
+| `POST /api/notice-flow/demo/scenario` | 服务端一键跑通 H41/X2/V71 全剧本并返回逐步 trace |
+
+不启动服务也可以用 CLI 验收同一领域引擎：
+
+```bash
+cd backend
+.venv/bin/python scripts/notice_flow_cli.py scenario
+.venv/bin/python scripts/notice_flow_cli.py import /path/to/old_h41.csv
+.venv/bin/python scripts/notice_flow_cli.py old-entry H41
+```
+
+独立 HTTP 剧本验收脚本（57 项断言，覆盖上述全部规则）位于仓外验收目录
+`/tmp/notice_verify/verify_http.py`，启动后端后执行
+`python3 /tmp/notice_verify/verify_http.py http://127.0.0.1:8000`。
+

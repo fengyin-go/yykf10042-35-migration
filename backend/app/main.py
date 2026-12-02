@@ -5,14 +5,16 @@
 """
 from __future__ import annotations
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.config import settings
 from app.routers import ROUTERS
+from app.services.notice_flow import FlowError
 from app.store import store
 
-app = FastAPI(title="航标巡检调度中心", version="1.0.0")
+app = FastAPI(title="航标巡检调度中心", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -21,6 +23,15 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.exception_handler(FlowError)
+async def flow_error_handler(_request: Request, exc: FlowError) -> JSONResponse:
+    """交接签收流程的业务错误统一返回 {ok:false,message}，保留状态码。"""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"ok": False, "message": str(exc), **({"payload": exc.payload} if exc.payload else {})},
+    )
 
 @app.get("/api/health")
 def health() -> dict[str, object]:
